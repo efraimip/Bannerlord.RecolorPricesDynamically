@@ -1,0 +1,9 @@
+<Solution>
+  <Configurations>
+    <Platform Name="Any CPU" />
+    <Platform Name="x64" />
+  </Configurations>
+  <Project Path="RecolorPricesDynamically/RecolorPricesDynamically.csproj" Id="333428c8-0c22-4bd9-b3d8-18fc2f68560f">
+    <Platform Solution="*|x64" Project="x64" />
+  </Project>
+</Solution>
