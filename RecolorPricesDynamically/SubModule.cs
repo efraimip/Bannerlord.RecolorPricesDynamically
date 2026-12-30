@@ -4,13 +4,11 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
 using TaleWorlds.CampaignSystem;
-using TaleWorlds.CampaignSystem.CampaignBehaviors;
 using TaleWorlds.CampaignSystem.Extensions;
 using TaleWorlds.CampaignSystem.Inventory;
 using TaleWorlds.CampaignSystem.Settlements;
 using TaleWorlds.CampaignSystem.ViewModelCollection.Inventory;
 using TaleWorlds.Core;
-using TaleWorlds.Core.ViewModelCollection;
 using TaleWorlds.Engine;
 using TaleWorlds.Engine.GauntletUI;
 using TaleWorlds.Library;
@@ -110,15 +108,6 @@ namespace RecolorPricesDynamically
                     MethodInfo target = AccessTools.Method(typeof(SPItemVM), methodName);
                     if (target != null)
                         harmony.Patch(target, postfix: itemPostfix);
-                }
-
-                MethodInfo tradeRumorTooltip = AccessTools.Method(typeof(ItemMenuVM), "SetMerchandiseComponentTooltip");
-                if (tradeRumorTooltip != null)
-                {
-                    harmony.Patch(
-                        tradeRumorTooltip,
-                        prefix: new HarmonyMethod(typeof(InventoryScreenColorPatch), nameof(InventoryScreenColorPatch.AddCurrentTownTradeRumors)),
-                        finalizer: new HarmonyMethod(typeof(InventoryScreenColorPatch), nameof(InventoryScreenColorPatch.RemoveCurrentTownTradeRumors)));
                 }
             }
             catch (Exception ex)
@@ -289,7 +278,7 @@ namespace RecolorPricesDynamically
             RefreshAgeText();
 
             string msg = paidCost > 0
-                ? $"Trade prices updated! (-{paidCost} denars)"
+                ? $"Trade prices updated! (-{paidCost} coins)"
                 : "Trade prices updated!";
             InformationManager.DisplayMessage(new InformationMessage(msg, Colors.Green));
         }
@@ -395,70 +384,10 @@ namespace RecolorPricesDynamically
 
     public static class InventoryScreenColorPatch
     {
-        internal sealed class TradeRumorScope
-        {
-            public List<TradeRumor> ActiveRumors;
-            public List<TradeRumor> TemporaryRumors;
-        }
-
-        private static readonly FieldInfo TargetItemField = AccessTools.Field(typeof(ItemMenuVM), "_targetItem");
-        private static readonly FieldInfo TradeRumorsField = AccessTools.Field(typeof(TradeRumorsCampaignBehavior), "_tradeRumors");
         private static WeakReference<SPInventoryVM> _activeInventory;
 
         public static bool HasActiveInventory =>
             _activeInventory != null && _activeInventory.TryGetTarget(out _);
-
-        internal static void AddCurrentTownTradeRumors(ItemMenuVM __instance, ref TradeRumorScope __state)
-        {
-            if (!GlobalPriceCache.HasCache || Campaign.Current == null)
-                return;
-
-            var itemVM = TargetItemField?.GetValue(__instance) as ItemVM;
-            ItemObject item = itemVM?.ItemRosterElement.EquipmentElement.Item;
-            if (item == null)
-                return;
-
-            var behavior = Campaign.Current.GetCampaignBehavior<TradeRumorsCampaignBehavior>();
-            if (behavior == null)
-                return;
-
-            var activeRumors = TradeRumorsField?.GetValue(behavior) as List<TradeRumor>;
-            var towns = Town.AllTowns;
-            if (activeRumors == null || towns == null)
-                return;
-
-            __state = new TradeRumorScope
-            {
-                ActiveRumors = activeRumors,
-                TemporaryRumors = new List<TradeRumor>()
-            };
-
-            for (int i = 0; i < towns.Count; i++)
-            {
-                Town town = towns[i];
-                if (town?.Settlement == null || town.MarketData == null)
-                    continue;
-
-                int price = town.MarketData.GetPrice(item);
-                if (price <= 0)
-                    continue;
-
-                var rumor = new TradeRumor(town.Settlement, item, price, price, 5);
-                activeRumors.Add(rumor);
-                __state.TemporaryRumors.Add(rumor);
-            }
-        }
-
-        internal static Exception RemoveCurrentTownTradeRumors(ItemMenuVM __instance, TradeRumorScope __state, Exception __exception)
-        {
-            if (__state != null)
-            {
-                for (int i = 0; i < __state.TemporaryRumors.Count; i++)
-                    __state.ActiveRumors.Remove(__state.TemporaryRumors[i]);
-            }
-
-            return __exception;
-        }
 
         public static void OnInventoryUpdated(SPInventoryVM __instance)
         {
