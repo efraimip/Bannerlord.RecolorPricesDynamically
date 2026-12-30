@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
@@ -7,6 +8,7 @@ using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.CampaignBehaviors;
 using TaleWorlds.CampaignSystem.Extensions;
 using TaleWorlds.CampaignSystem.Inventory;
+using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.CampaignSystem.Settlements;
 using TaleWorlds.CampaignSystem.ViewModelCollection.Inventory;
 using TaleWorlds.Core;
@@ -112,13 +114,28 @@ namespace RecolorPricesDynamically
                         harmony.Patch(target, postfix: itemPostfix);
                 }
 
-                MethodInfo tradeRumorTooltip = AccessTools.Method(typeof(ItemMenuVM), "SetMerchandiseComponentTooltip");
-                if (tradeRumorTooltip != null)
+                var tooltipPostfix = new HarmonyMethod(typeof(InventoryScreenColorPatch), nameof(InventoryScreenColorPatch.AddLiveMarketTooltip));
+                MethodInfo merchTooltip = AccessTools.Method(typeof(ItemMenuVM), "SetMerchandiseComponentTooltip");
+                MethodInfo horseTooltip = AccessTools.Method(typeof(ItemMenuVM), "SetHorseComponentTooltip");
+                MethodInfo tradeRumorsGetter = AccessTools.PropertyGetter(typeof(TradeRumorsCampaignBehavior), "TradeRumors");
+
+                if (horseTooltip != null)
+                    harmony.Patch(horseTooltip, postfix: tooltipPostfix);
+
+                if (merchTooltip != null)
                 {
                     harmony.Patch(
-                        tradeRumorTooltip,
-                        prefix: new HarmonyMethod(typeof(InventoryScreenColorPatch), nameof(InventoryScreenColorPatch.AddCurrentTownTradeRumors)),
-                        finalizer: new HarmonyMethod(typeof(InventoryScreenColorPatch), nameof(InventoryScreenColorPatch.RemoveCurrentTownTradeRumors)));
+                        merchTooltip,
+                        prefix: new HarmonyMethod(typeof(InventoryScreenColorPatch), nameof(InventoryScreenColorPatch.BeginSuppressVanillaRumors)),
+                        postfix: tooltipPostfix,
+                        finalizer: new HarmonyMethod(typeof(InventoryScreenColorPatch), nameof(InventoryScreenColorPatch.EndSuppressVanillaRumors)));
+                }
+
+                if (tradeRumorsGetter != null)
+                {
+                    harmony.Patch(
+                        tradeRumorsGetter,
+                        prefix: new HarmonyMethod(typeof(InventoryScreenColorPatch), nameof(InventoryScreenColorPatch.SuppressTradeRumorsPrefix)));
                 }
             }
             catch (Exception ex)
@@ -395,69 +412,316 @@ namespace RecolorPricesDynamically
 
     public static class InventoryScreenColorPatch
     {
-        internal sealed class TradeRumorScope
-        {
-            public List<TradeRumor> ActiveRumors;
-            public List<TradeRumor> TemporaryRumors;
-        }
+        private const string SellHeaderLabel = "Best Sell Prices";
+        private const string BuyHeaderLabel = "Best Buy Prices";
+        private const string CheaperLabel = "Cheaper in ";
+        private const string CheapestHereLabel = "Lowest price here";
+        private const string RowMarkerTag = "\u200B";
+        private const int MaxTooltipTowns = 5;
+
+        private static readonly Color HeaderColor = new Color(0.95f, 0.85f, 0.55f, 1f);
+        private static readonly Color BestColor = new Color(0.22f, 1.0f, 0.22f, 1f);
+        private static readonly Color AltBestColor = new Color(0.64f, 0.83f, 0.42f, 1f);
+        private static readonly Color BuyColor = new Color(0.96f, 0.88f, 0.77f, 1f);
+        private static readonly Color RedColor = new Color(1.0f, 0.30f, 0.30f, 1f);
 
         private static readonly FieldInfo TargetItemField = AccessTools.Field(typeof(ItemMenuVM), "_targetItem");
-        private static readonly FieldInfo TradeRumorsField = AccessTools.Field(typeof(TradeRumorsCampaignBehavior), "_tradeRumors");
+        private static readonly MethodInfo CreateColoredPropertyMethod = AccessTools.Method(typeof(ItemMenuVM), "CreateColoredProperty");
+        private static readonly IEnumerable<TradeRumor> EmptyRumors = new List<TradeRumor>(0);
+
+        private static bool _suppressVanillaRumors;
+        private static bool _reportedTooltipError;
+        private static string _lastLoggedItem;
         private static WeakReference<SPInventoryVM> _activeInventory;
+
+        private static readonly string DebugLogPath = System.IO.Path.Combine(
+            System.IO.Path.GetDirectoryName(typeof(InventoryScreenColorPatch).Assembly.Location) ?? ".",
+            "tooltip_debug.log");
+
+        internal static void LogDebug(string msg)
+        {
+            try
+            {
+                File.AppendAllText(DebugLogPath, $"[{DateTime.Now:HH:mm:ss.fff}] {msg}{Environment.NewLine}");
+            }
+            catch
+            {
+            }
+        }
 
         public static bool HasActiveInventory =>
             _activeInventory != null && _activeInventory.TryGetTarget(out _);
 
-        internal static void AddCurrentTownTradeRumors(ItemMenuVM __instance, ref TradeRumorScope __state)
+        internal static void BeginSuppressVanillaRumors(ref bool __state)
         {
-            if (!GlobalPriceCache.HasCache || Campaign.Current == null)
-                return;
+            __state = _suppressVanillaRumors;
+            _suppressVanillaRumors = __state || GlobalPriceCache.HasCache;
+        }
 
-            var itemVM = TargetItemField?.GetValue(__instance) as ItemVM;
-            ItemObject item = itemVM?.ItemRosterElement.EquipmentElement.Item;
-            if (item == null)
-                return;
+        internal static Exception EndSuppressVanillaRumors(Exception __exception, bool __state)
+        {
+            _suppressVanillaRumors = __state;
+            return __exception;
+        }
 
-            var behavior = Campaign.Current.GetCampaignBehavior<TradeRumorsCampaignBehavior>();
-            if (behavior == null)
-                return;
+        internal static bool SuppressTradeRumorsPrefix(ref IEnumerable<TradeRumor> __result)
+        {
+            if (!_suppressVanillaRumors)
+                return true;
 
-            var activeRumors = TradeRumorsField?.GetValue(behavior) as List<TradeRumor>;
-            var towns = Town.AllTowns;
-            if (activeRumors == null || towns == null)
-                return;
+            __result = EmptyRumors;
+            return false;
+        }
 
-            __state = new TradeRumorScope
+        internal static void AddLiveMarketTooltip(ItemMenuVM __instance)
+        {
+            try
             {
-                ActiveRumors = activeRumors,
-                TemporaryRumors = new List<TradeRumor>()
-            };
+                if (__instance == null)
+                {
+                    LogDebug("EARLY: __instance is null");
+                    return;
+                }
+                if (Campaign.Current == null)
+                {
+                    LogDebug("EARLY: Campaign.Current is null");
+                    return;
+                }
 
-            for (int i = 0; i < towns.Count; i++)
+                var properties = __instance.TargetItemProperties;
+                if (properties == null)
+                {
+                    LogDebug("EARLY: TargetItemProperties is null");
+                    return;
+                }
+
+                // Remove any previously injected market lines to prevent duplicates.
+                for (int i = properties.Count - 1; i >= 0; i--)
+                {
+                    string label = properties[i]?.DefinitionLabel;
+                    if (label != null &&
+                        (label.Contains(RowMarkerTag) ||
+                         label == SellHeaderLabel ||
+                         label == BuyHeaderLabel ||
+                         label.StartsWith(CheaperLabel, StringComparison.Ordinal) ||
+                         label == CheapestHereLabel))
+                    {
+                        properties.RemoveAt(i);
+                    }
+                }
+
+                if (!GlobalPriceCache.HasCache)
+                    return;
+
+                object rawTarget = TargetItemField?.GetValue(__instance);
+                var itemVM = rawTarget as ItemVM;
+                var spItemVM = rawTarget as SPItemVM;
+                ItemObject item = itemVM?.ItemRosterElement.EquipmentElement.Item;
+                if (item == null)
+                {
+                    LogDebug($"EARLY: item is null (rawTarget={rawTarget?.GetType().FullName ?? "null"}, TargetItemField={TargetItemField != null})");
+                    return;
+                }
+
+                var towns = Town.AllTowns;
+                if (towns == null || towns.Count == 0)
+                {
+                    LogDebug("EARLY: Town.AllTowns is empty");
+                    return;
+                }
+
+                MobileParty mainParty = MobileParty.MainParty;
+                Vec2 playerPos = mainParty != null ? mainParty.GetPosition2D : Vec2.Zero;
+                int currentCost = spItemVM != null ? spItemVM.ItemCost : 0;
+
+                var bestBuys = new List<(string TownName, int Price, int DistKm, string Dir, int Stock)>(MaxTooltipTowns + 1);
+                var bestSells = new List<(string TownName, int Price, int DistKm, string Dir, int Stock)>(MaxTooltipTowns + 1);
+
+                for (int i = 0; i < towns.Count; i++)
+                {
+                    Town town = towns[i];
+                    if (town?.Settlement == null || town.MarketData == null)
+                        continue;
+
+                    string townName = town.Name != null ? town.Name.ToString() : town.Settlement.Name?.ToString();
+                    if (string.IsNullOrEmpty(townName))
+                        continue;
+
+                    Vec2 townPos = town.Settlement.GetPosition2D;
+                    int distKm = mainParty != null ? (int)Math.Round(playerPos.Distance(townPos)) : 0;
+                    string dir = mainParty != null ? GetCompassDirection(playerPos, townPos) : string.Empty;
+                    int stock = town.Settlement.ItemRoster != null ? town.Settlement.ItemRoster.GetItemNumber(item) : 0;
+
+                    int buyPrice = town.MarketData.GetPrice(item, mainParty, isSelling: false, null);
+                    if (buyPrice > 0)
+                        InsertLowest(bestBuys, townName, buyPrice, distKm, dir, stock);
+
+                    int sellPrice = town.MarketData.GetPrice(item, mainParty, isSelling: true, null);
+                    if (sellPrice > 0)
+                        InsertHighest(bestSells, townName, sellPrice, distKm, dir, stock);
+                }
+
+                if (bestBuys.Count == 0 && bestSells.Count == 0)
+                {
+                    LogDebug($"EARLY: 0 prices for {item.StringId} across {towns.Count} towns");
+                    return;
+                }
+
+                int beforeCount = properties.Count;
+
+                if (currentCost > 0 && bestBuys.Count > 0)
+                {
+                    if (bestBuys[0].Price < currentCost)
+                    {
+                        AddTooltipRow(__instance, properties,
+                            $"{RowMarkerTag}{CheaperLabel}{bestBuys[0].TownName}: {bestBuys[0].Price}g",
+                            string.Empty, RedColor);
+                    }
+                    else
+                    {
+                        AddTooltipRow(__instance, properties,
+                            $"{RowMarkerTag}{CheapestHereLabel}",
+                            string.Empty, BestColor);
+                    }
+                }
+
+                if (bestSells.Count > 0)
+                {
+                    AddTooltipRow(__instance, properties, $"{RowMarkerTag}{SellHeaderLabel}", string.Empty, HeaderColor);
+                    for (int i = 0; i < bestSells.Count; i++)
+                    {
+                        var entry = bestSells[i];
+                        string profitText = string.Empty;
+                        if (currentCost > 0)
+                        {
+                            int pct = (int)Math.Round(((entry.Price - currentCost) / (float)currentCost) * 100f);
+                            profitText = pct >= 0 ? $"  +{pct}%" : $"  {pct}%";
+                        }
+
+                        string value = $"{entry.DistKm} km {entry.Dir}  {entry.Price}g{profitText}";
+                        Color color = i == 0 ? BestColor : AltBestColor;
+                        AddTooltipRow(__instance, properties, $"{RowMarkerTag}{entry.TownName}", value, color);
+                    }
+                }
+
+                if (bestBuys.Count > 0)
+                {
+                    AddTooltipRow(__instance, properties, $"{RowMarkerTag}{BuyHeaderLabel}", string.Empty, HeaderColor);
+                    for (int i = 0; i < bestBuys.Count; i++)
+                    {
+                        var entry = bestBuys[i];
+                        string value = $"{entry.DistKm} km {entry.Dir}  {entry.Price}g  Stock: {entry.Stock}";
+                        AddTooltipRow(__instance, properties, $"{RowMarkerTag}{entry.TownName}", value, BuyColor);
+                    }
+                }
+
+                if (_lastLoggedItem != item.StringId)
+                {
+                    _lastLoggedItem = item.StringId;
+                    string bestBuy = bestBuys.Count > 0 ? $"{bestBuys[0].TownName}:{bestBuys[0].Price}" : "none";
+                    string bestSell = bestSells.Count > 0 ? $"{bestSells[0].TownName}:{bestSells[0].Price}" : "none";
+                    LogDebug($"OK: {item.StringId} cost={currentCost} towns={towns.Count} props={beforeCount}->{properties.Count} " +
+                             $"bestBuy={bestBuy} bestSell={bestSell}");
+                }
+            }
+            catch (Exception ex)
             {
-                Town town = towns[i];
-                if (town?.Settlement == null || town.MarketData == null)
-                    continue;
-
-                int price = town.MarketData.GetPrice(item);
-                if (price <= 0)
-                    continue;
-
-                var rumor = new TradeRumor(town.Settlement, item, price, price, 5);
-                activeRumors.Add(rumor);
-                __state.TemporaryRumors.Add(rumor);
+                LogDebug($"EXCEPTION: {ex}");
+                if (!_reportedTooltipError)
+                {
+                    _reportedTooltipError = true;
+                    InformationManager.DisplayMessage(new InformationMessage(
+                        $"[RecolorPricesDynamically] Tooltip error: {ex.Message}", Colors.Red));
+                }
             }
         }
 
-        internal static Exception RemoveCurrentTownTradeRumors(ItemMenuVM __instance, TradeRumorScope __state, Exception __exception)
+        private static void AddTooltipRow(
+            ItemMenuVM instance,
+            MBBindingList<ItemMenuTooltipPropertyVM> properties,
+            string definition,
+            string value,
+            Color color)
         {
-            if (__state != null)
+            if (CreateColoredPropertyMethod != null)
             {
-                for (int i = 0; i < __state.TemporaryRumors.Count; i++)
-                    __state.ActiveRumors.Remove(__state.TemporaryRumors[i]);
+                CreateColoredPropertyMethod.Invoke(instance, new object[]
+                {
+                    properties,
+                    definition,
+                    value,
+                    color,
+                    0,
+                    null,
+                    TaleWorlds.Core.ViewModelCollection.Information.TooltipProperty.TooltipPropertyFlags.None
+                });
+            }
+            else
+            {
+                properties.Add(new ItemMenuTooltipPropertyVM(definition, value, 0, color));
+            }
+        }
+
+        private static string GetCompassDirection(Vec2 from, Vec2 to)
+        {
+            float dx = to.X - from.X;
+            float dy = to.Y - from.Y;
+            double angle = Math.Atan2(dy, dx) * (180.0 / Math.PI);
+            if (angle < 0)
+                angle += 360.0;
+
+            if (angle >= 337.5 || angle < 22.5) return "E";
+            if (angle < 67.5) return "NE";
+            if (angle < 112.5) return "N";
+            if (angle < 157.5) return "NW";
+            if (angle < 202.5) return "W";
+            if (angle < 247.5) return "SW";
+            if (angle < 292.5) return "S";
+            return "SE";
+        }
+
+        private static void InsertLowest(
+            List<(string TownName, int Price, int DistKm, string Dir, int Stock)> list,
+            string townName, int price, int distKm, string dir, int stock)
+        {
+            if (list.Count == MaxTooltipTowns && price >= list[list.Count - 1].Price)
+                return;
+
+            int insertAt = list.Count;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (price < list[i].Price)
+                {
+                    insertAt = i;
+                    break;
+                }
             }
 
-            return __exception;
+            list.Insert(insertAt, (townName, price, distKm, dir, stock));
+            if (list.Count > MaxTooltipTowns)
+                list.RemoveAt(MaxTooltipTowns);
+        }
+
+        private static void InsertHighest(
+            List<(string TownName, int Price, int DistKm, string Dir, int Stock)> list,
+            string townName, int price, int distKm, string dir, int stock)
+        {
+            if (list.Count == MaxTooltipTowns && price <= list[list.Count - 1].Price)
+                return;
+
+            int insertAt = list.Count;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (price > list[i].Price)
+                {
+                    insertAt = i;
+                    break;
+                }
+            }
+
+            list.Insert(insertAt, (townName, price, distKm, dir, stock));
+            if (list.Count > MaxTooltipTowns)
+                list.RemoveAt(MaxTooltipTowns);
         }
 
         public static void OnInventoryUpdated(SPInventoryVM __instance)
