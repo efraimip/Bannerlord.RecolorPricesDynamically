@@ -31,9 +31,9 @@ namespace RecolorPricesDynamically
                 .SetFolderName("RecolorPricesDynamically")
                 .SetSubFolder("");
 
-            builder.CreateGroup("Trade Price Updates", group => group
+            builder.CreateGroup("1. Trade Price Updates", group => group
                 .SetGroupOrder(0)
-                .AddToggle("UpdatesCostGold", "Trade Price Updates Cost Gold?",
+                .AddBool("UpdatesCostGold", "Trade Price Updates Cost Gold?",
                     new ProxyRef<bool>(() => Data.UpdatesCostGold, v => Data.UpdatesCostGold = v),
                     b => b.SetOrder(0).SetRequireRestart(false)
                           .SetHintText("When ON, clicking the trade price update button deducts gold from your account."))
